@@ -1,0 +1,64 @@
+# Example: rustdesk-keyexchange-proxy in front of OSS hbbs.
+#
+#   Client ──TCP 21116 (encrypted)──▶ keyexchange-proxy ──TCP 21116 (plain)──▶ hbbs
+#   Client ──UDP 21116 ─────────────────────────────────────────────────────▶ hbbs
+#
+# hbbs publishes UDP 21116 (and 21115/21118) itself; its TCP 21116 is only reachable inside
+# the compose network, through the proxy.
+services:
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbs -r ${RELAY_SERVER:-172.16.0.6:21117}
+    restart: unless-stopped
+    ports:
+      - "21115:21115"          # NAT type test (TCP)
+      - "21116:21116/udp"      # registration / heartbeats (UDP): NOT proxied
+      - "21118:21118"          # web client websocket
+      # TCP 21116 deliberately NOT published: the proxy owns it.
+    volumes:
+      - /mnt/DATA/app_vol/rustdesk:/root   # id_ed25519 lives here
+    depends_on: [hbbr]
+
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    command: hbbr
+    restart: unless-stopped
+    ports:
+      - "21117:21117"
+      - "21119:21119"
+    volumes:
+      - /mnt/DATA/app_vol/rustdesk:/root
+
+  keyexchange-proxy:
+    build: .
+    image: rustdesk-keyexchange-proxy:latest
+    restart: unless-stopped
+    ports:
+      - "21116:21116/tcp"
+    environment:
+      LISTEN_ADDR: 0.0.0.0:21116
+      HBBS_ADDR: hbbs:21116
+      KEY_FILE_PATH: /data/id_ed25519
+      RUST_LOG: info
+      CONNECT_TIMEOUT_SECS: "10"
+      # Access control (optional):
+      MUST_LOGIN: "false"
+      # Verify tokens against the FastAPI server (POST /api/currentUser with Bearer token).
+      # api-server publishes 21114 on the host; plain http is fine on the LAN.
+      # Inside the same docker network you could use http://api-server:21114 instead.
+      API_SERVER_URL: ${API_SERVER_URL:-http://172.16.0.6:21114}
+      AUTH_CACHE_TTL_SECS: "60"
+      AUTH_NEGATIVE_TTL_SECS: "10"
+      AUTH_FAIL_OPEN: "false"
+    volumes:
+      # Same key hbbs uses, read-only. hbbs creates it as root with mode 0644/0600;
+      # the image runs as root, so either works.
+      - /mnt/DATA/app_vol/rustdesk:/data:ro
+    depends_on: [hbbs]
+    # If the API server runs in another compose project, join its network, e.g.:
+    # networks: [default, rustdesk-api]
+
+# networks:
+#   rustdesk-api:
+#     external: true
+#     name: rustdesk-api-server_default

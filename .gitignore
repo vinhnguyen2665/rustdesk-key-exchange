@@ -1,0 +1,6 @@
+/target
+# never commit server keys
+id_ed25519*
+*.key
+.env
+.lh/

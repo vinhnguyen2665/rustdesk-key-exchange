@@ -1,0 +1,46 @@
+// Subset of rustdesk/hbb_common protos/rendezvous.proto used by the proxy (documentation only:
+// the Rust code declares the same messages with prost derives, so no protoc is needed).
+// Field numbers verified against hbb_common upstream (commit 4aa4ed2, 2026-11-27).
+syntax = "proto3";
+package hbb;
+
+message KeyExchange {
+  repeated bytes keys = 1;
+  uint32 version = 2;        // 0 = original scheme (the only one this proxy offers)
+  bytes signed_params = 3;   // never sent by this proxy
+}
+
+message PunchHoleRequest {
+  string id = 1;
+  // NatType nat_type = 2; string licence_key = 3; ConnType conn_type = 4;
+  string token = 5;
+  string version = 6;
+  // ... fields 7-12 not needed
+}
+
+message PunchHoleResponse {
+  // bytes socket_addr = 1; bytes pk = 2; Failure failure = 3; ...
+  string other_failure = 7;
+}
+
+message RequestRelay {
+  string id = 1;
+  string uuid = 2;
+  // bytes socket_addr = 3; string relay_server = 4; bool secure = 5; ...
+  string token = 8;
+}
+
+message RelayResponse {
+  string uuid = 2;
+  string refuse_reason = 6;
+}
+
+message RendezvousMessage {
+  oneof union {
+    PunchHoleRequest punch_hole_request = 8;
+    PunchHoleResponse punch_hole_response = 11;
+    RequestRelay request_relay = 18;
+    RelayResponse relay_response = 19;
+    KeyExchange key_exchange = 25;   // wire tag 0xCA 0x01
+  }
+}
