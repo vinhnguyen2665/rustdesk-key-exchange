@@ -31,7 +31,7 @@ services:
 
   keyexchange-proxy:
     build: .
-    image: rustdesk-keyexchange-proxy:latest
+    image: repo.zero9vn.com/rustdesk-keyexchange-proxy:2026.12.10-1
     restart: unless-stopped
     ports:
       - "21116:21116/tcp"
