@@ -10,14 +10,16 @@
 //!
 //! Sending the KeyExchange to every client is what lejianwen/rustdesk-server and hbbs-pro do:
 //! clients that don't run `secure_tcp` simply ignore the unknown message.
+//!
+//! The client side is any byte stream carrying `BytesCodec` frames: a plain `TcpStream` on
+//! port 21116, or a [`crate::ws_bridge::WsByteStream`] for WebSocket clients on port 21118.
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use prost::Message;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
@@ -39,22 +41,27 @@ pub struct Ctx {
     pub key: ServerKey,
     pub auth: Authenticator,
     pub hbbs_addr: String,
+    /// hbbr's TCP relay port, target of the WebSocket relay bridge (port 21119).
+    pub hbbr_addr: String,
     pub connect_timeout: Duration,
     /// How long to wait for the client's first frame (hbbs itself closes idle TCP after 30 s).
     pub first_frame_timeout: Duration,
 }
 
-pub async fn handle_conn(client: TcpStream, peer: SocketAddr, ctx: Arc<Ctx>, shutdown: CancellationToken) {
+/// A client stream the rendezvous proxy can serve.
+pub trait ClientStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ClientStream for S {}
+
+/// Serves one rendezvous client. `peer` is only used in logs.
+pub async fn handle_conn<S: ClientStream>(client: S, peer: String, ctx: Arc<Ctx>, shutdown: CancellationToken) {
     debug!(%peer, "accepted");
-    match handle_inner(client, peer, &ctx, &shutdown).await {
+    match handle_inner(client, &peer, &ctx, &shutdown).await {
         Ok(()) => debug!(%peer, "closed"),
         Err(e) => debug!(%peer, "closed: {e:#}"),
     }
 }
 
-async fn handle_inner(mut client: TcpStream, peer: SocketAddr, ctx: &Ctx, shutdown: &CancellationToken) -> Result<()> {
-    client.set_nodelay(true).ok();
-
+async fn handle_inner<S: ClientStream>(mut client: S, peer: &str, ctx: &Ctx, shutdown: &CancellationToken) -> Result<()> {
     // Phase 1: the server speaks first.
     let hs = Handshake::new();
     timeout(HANDSHAKE_WRITE_TIMEOUT, write_frame(&mut client, &hs.phase1_message(&ctx.key)))
@@ -113,16 +120,16 @@ enum C2U {
     Denied,
 }
 
-async fn pipe_framed(
-    client: TcpStream,
+async fn pipe_framed<S: ClientStream>(
+    client: S,
     upstream: TcpStream,
     crypto: Option<(Sealer, Opener)>,
     first: Option<Bytes>,
-    peer: SocketAddr,
+    peer: &str,
     ctx: &Ctx,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let (client_r, client_w) = client.into_split();
+    let (client_r, client_w) = tokio::io::split(client);
     let (up_r, up_w) = upstream.into_split();
     let (sealer, opener) = match crypto {
         Some((s, o)) => (Some(s), Some(o)),
@@ -153,7 +160,7 @@ async fn pipe_framed(
     result
 }
 
-async fn client_writer(mut w: OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>, mut sealer: Option<Sealer>) -> Result<()> {
+async fn client_writer<W: AsyncWrite + Unpin>(mut w: W, mut rx: mpsc::Receiver<Bytes>, mut sealer: Option<Sealer>) -> Result<()> {
     while let Some(msg) = rx.recv().await {
         match sealer.as_mut() {
             Some(s) => write_frame(&mut w, &s.seal(&msg)).await?,
@@ -174,13 +181,13 @@ async fn hbbs_to_client(up_r: OwnedReadHalf, tx: mpsc::Sender<Bytes>) -> Result<
     Ok(())
 }
 
-async fn client_to_hbbs(
-    client_r: OwnedReadHalf,
+async fn client_to_hbbs<R: AsyncRead + Unpin>(
+    client_r: R,
     mut up_w: OwnedWriteHalf,
     mut opener: Option<Opener>,
     first: Option<Bytes>,
     tx: mpsc::Sender<Bytes>,
-    peer: SocketAddr,
+    peer: &str,
     ctx: &Ctx,
 ) -> Result<C2U> {
     let mut client_r = BufReader::new(client_r);
@@ -206,7 +213,7 @@ async fn client_to_hbbs(
 }
 
 /// `MUST_LOGIN`: returns the refusal to send back when a connection request lacks a valid token.
-async fn screen(plain: &[u8], peer: SocketAddr, auth: &Authenticator) -> Option<Bytes> {
+async fn screen(plain: &[u8], peer: &str, auth: &Authenticator) -> Option<Bytes> {
     if !auth.enabled() {
         return None;
     }
@@ -235,67 +242,14 @@ async fn screen(plain: &[u8], peer: SocketAddr, auth: &Authenticator) -> Option<
 mod tests {
     //! End-to-end: libsodium-based client (same calls as the RustDesk client) ↔ proxy ↔ fake hbbs.
     use super::*;
-    use crate::auth::{AuthConfig, MSG_LOGIN_REQUIRED};
-    use crate::proto::{KeyExchange, PunchHoleRequest};
-    use base64::Engine as _;
-    use sodiumoxide::crypto::{box_, secretbox, sign};
+    use crate::auth::MSG_LOGIN_REQUIRED;
+    use crate::test_util::*;
+    use sodiumoxide::crypto::secretbox;
+    use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
-    const SEED: [u8; 32] = [3u8; 32];
-
-    fn server_key() -> ServerKey {
-        ServerKey::from_bytes(base64::engine::general_purpose::STANDARD.encode(SEED).as_bytes()).unwrap()
-    }
-
-    fn rs_pk() -> sign::PublicKey {
-        let (pk, _) = sign::keypair_from_seed(&sign::Seed(SEED));
-        pk
-    }
-
-    /// Answers PunchHoleRequest with a PunchHoleResponse naming the id; echoes anything else.
-    async fn fake_hbbs() -> SocketAddr {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut s, _) = l.accept().await.unwrap();
-                tokio::spawn(async move {
-                    while let Ok(Some(f)) = read_frame(&mut s).await {
-                        let out = match RendezvousMessage::parse(&f).and_then(|m| m.union) {
-                            Some(Union::PunchHoleRequest(ph)) => RendezvousMessage::wrap(Union::PunchHoleResponse(
-                                PunchHoleResponse { other_failure: format!("hbbs saw {}", ph.id) },
-                            ))
-                            .encode_to_vec(),
-                            _ => f.to_vec(),
-                        };
-                        if write_frame(&mut s, &out).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        addr
-    }
-
     async fn start_proxy(must_login: bool) -> (SocketAddr, CancellationToken) {
-        let hbbs = fake_hbbs().await;
-        let ctx = Arc::new(Ctx {
-            key: server_key(),
-            auth: Authenticator::new(AuthConfig {
-                must_login,
-                jwt_secret: None,
-                api_server_url: None,
-                cache_ttl: Duration::from_secs(60),
-                negative_ttl: Duration::from_secs(10),
-                request_timeout: Duration::from_secs(1),
-                fail_open: false,
-            })
-            .unwrap(),
-            hbbs_addr: hbbs.to_string(),
-            connect_timeout: Duration::from_secs(2),
-            first_frame_timeout: Duration::from_secs(5),
-        });
+        let ctx = ctx(fake_hbbs().await, fake_hbbr().await, must_login);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let sd = CancellationToken::new();
@@ -303,51 +257,18 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, p) = l.accept().await.unwrap();
-                tokio::spawn(handle_conn(s, p, ctx.clone(), sd2.clone()));
+                tokio::spawn(handle_conn(s, p.to_string(), ctx.clone(), sd2.clone()));
             }
         });
         (addr, sd)
     }
 
-    fn punch(id: &str, token: &str) -> Vec<u8> {
-        RendezvousMessage::wrap(Union::PunchHoleRequest(PunchHoleRequest {
-            id: id.into(),
-            token: token.into(),
-            version: "1.4.1".into(),
-        }))
-        .encode_to_vec()
-    }
-
-    fn nonce(n: u64) -> secretbox::Nonce {
-        let mut x = [0u8; 24];
-        x[..8].copy_from_slice(&n.to_le_bytes());
-        secretbox::Nonce(x)
-    }
-
-    /// The client half of `secure_tcp`, written with libsodium like `rustdesk/src/common.rs`.
     async fn secure_client(addr: SocketAddr) -> (TcpStream, secretbox::Key) {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let f = read_frame(&mut s).await.unwrap().unwrap();
-        let Some(Union::KeyExchange(ex)) = RendezvousMessage::parse(&f).unwrap().union else { panic!("no KX") };
-        assert_eq!(ex.keys.len(), 1);
-        let their = sign::verify(&ex.keys[0], &rs_pk()).expect("signature by the hbbs key");
-        let their = box_::PublicKey::from_slice(&their).unwrap();
-        let (our_pk, our_sk) = box_::gen_keypair();
-        let key = secretbox::gen_key();
-        let sealed = box_::seal(&key.0, &box_::Nonce([0; 24]), &their, &our_sk);
-        let out = RendezvousMessage::wrap(Union::KeyExchange(KeyExchange {
-            keys: vec![our_pk.0.to_vec(), sealed],
-            ..Default::default()
-        }));
-        write_frame(&mut s, &out.encode_to_vec()).await.unwrap();
+        let (reply, key) = client_key_exchange(&f);
+        write_frame(&mut s, &reply).await.unwrap();
         (s, key)
-    }
-
-    fn other_failure(plain: &[u8]) -> String {
-        match RendezvousMessage::parse(plain).unwrap().union {
-            Some(Union::PunchHoleResponse(r)) => r.other_failure,
-            other => panic!("unexpected {other:?}"),
-        }
     }
 
     #[tokio::test]

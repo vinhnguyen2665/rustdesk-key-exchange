@@ -18,8 +18,12 @@ RUN cargo build --release --locked \
 FROM scratch
 COPY --from=build /src/target/release/rustdesk-keyexchange-proxy /rustdesk-keyexchange-proxy
 ENV LISTEN_ADDR=0.0.0.0:21116 \
+    WS_ID_LISTEN_ADDR=0.0.0.0:21118 \
+    WS_RELAY_LISTEN_ADDR=0.0.0.0:21119 \
     HBBS_ADDR=hbbs:21116 \
+    HBBR_ADDR=hbbr:21117 \
     KEY_FILE_PATH=/data/id_ed25519 \
     RUST_LOG=info
-EXPOSE 21116/tcp
+# 21116: rendezvous TCP, 21118: /ws/id, 21119: /ws/relay
+EXPOSE 21116/tcp 21118/tcp 21119/tcp
 ENTRYPOINT ["/rustdesk-keyexchange-proxy"]
