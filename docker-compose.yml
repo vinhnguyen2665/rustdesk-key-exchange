@@ -2,22 +2,24 @@
 #
 #   Client ──TCP 21116 (encrypted)──▶ keyexchange-proxy ──TCP 21116 (plain)──▶ hbbs
 #   Client ──UDP 21116 ─────────────────────────────────────────────────────▶ hbbs
+#   nginx  ──WS 21118 (/ws/id) ──────────▶ keyexchange-proxy ──TCP 21116──────▶ hbbs
+#   nginx  ──WS 21119 (/ws/relay) ───────▶ keyexchange-proxy ──TCP 21117──────▶ hbbr
 #
-# hbbs publishes UDP 21116 (and 21115/21118) itself; its TCP 21116 is only reachable inside
-# the compose network, through the proxy.
+# hbbs publishes UDP 21116 and TCP 21115 itself; its TCP 21116 is only reachable inside the
+# compose network, through the proxy. 21118/21119 now belong to the proxy, so hbbs/hbbr must
+# not publish them any more (same host port, so the nginx upstreams stay as they are).
 services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
     command: hbbs -r ${RELAY_SERVER:-172.16.0.6:21117}
     restart: unless-stopped
     ports:
-      - "21115:21115"          # NAT type test (TCP)
-      - "21116:21116/udp"      # registration / heartbeats (UDP): NOT proxied
-      - "21118:21118"          # web client websocket
-      # TCP 21116 deliberately NOT published: the proxy owns it.
+      - "21115:21115" # NAT type test (TCP)
+      - "21116:21116/udp" # registration / heartbeats (UDP): NOT proxied
+      # TCP 21116 and 21118 deliberately NOT published: the proxy owns them.
     volumes:
-      - /mnt/DATA/app_vol/rustdesk:/root   # id_ed25519 lives here
-    depends_on: [hbbr]
+      - /mnt/DATA/app_vol/rustdesk:/root # id_ed25519 lives here
+    depends_on: [ hbbr ]
 
   hbbr:
     image: rustdesk/rustdesk-server:latest
@@ -25,7 +27,7 @@ services:
     restart: unless-stopped
     ports:
       - "21117:21117"
-      - "21119:21119"
+      # 21119 NOT published: the proxy owns it (/ws/relay → hbbr:21117).
     volumes:
       - /mnt/DATA/app_vol/rustdesk:/root
 
@@ -34,10 +36,15 @@ services:
     image: repo.zero9vn.com/rustdesk-keyexchange-proxy:2026.12.10-1
     restart: unless-stopped
     ports:
-      - "21116:21116/tcp"
+      - "21116:21116/tcp" # rendezvous TCP (secure_tcp)
+      - "21118:21118/tcp" # /ws/id    → hbbs:21116 (secure_tcp too)
+      - "21119:21119/tcp" # /ws/relay → hbbr:21117
     environment:
       LISTEN_ADDR: 0.0.0.0:21116
+      WS_ID_LISTEN_ADDR: 0.0.0.0:21118 # "off" to disable
+      WS_RELAY_LISTEN_ADDR: 0.0.0.0:21119 # "off" to disable
       HBBS_ADDR: hbbs:21116
+      HBBR_ADDR: hbbr:21117
       KEY_FILE_PATH: /data/id_ed25519
       RUST_LOG: info
       CONNECT_TIMEOUT_SECS: "10"
@@ -54,11 +61,11 @@ services:
       # Same key hbbs uses, read-only. hbbs creates it as root with mode 0644/0600;
       # the image runs as root, so either works.
       - /mnt/DATA/app_vol/rustdesk:/data:ro
-    depends_on: [hbbs]
+    depends_on: [ hbbs, hbbr ]
     # If the API server runs in another compose project, join its network, e.g.:
     # networks: [default, rustdesk-api]
 
-# networks:
-#   rustdesk-api:
-#     external: true
-#     name: rustdesk-api-server_default
+    # networks:
+    #   rustdesk-api:
+    #     external: true
+    #     name: rustdesk-api-server_default

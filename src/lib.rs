@@ -6,3 +6,7 @@ pub mod codec;
 pub mod crypto;
 pub mod proto;
 pub mod proxy;
+pub mod ws_bridge;
+
+#[cfg(test)]
+mod test_util;

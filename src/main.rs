@@ -3,13 +3,20 @@
 //! A TCP proxy in front of the OSS `hbbs` rendezvous port (TCP 21116) that performs the
 //! `secure_tcp` key exchange RustDesk clients (1.4.1+) run when they are logged in to an API
 //! server, and optionally enforces `MUST_LOGIN`.
+//!
+//! Three listeners share one process:
+//! - `LISTEN_ADDR` (TCP 21116): rendezvous clients → hbbs, secure_tcp handled here;
+//! - `WS_ID_LISTEN_ADDR` (21118, `/ws/id`): the same over WebSocket;
+//! - `WS_RELAY_LISTEN_ADDR` (21119, `/ws/relay`): WebSocket relay clients → hbbr.
 
 
 use anyhow::{Context, Result};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -18,6 +25,7 @@ use tracing::{error, info, warn};
 use rustdesk_keyexchange_proxy::auth::{AuthConfig, Authenticator};
 use rustdesk_keyexchange_proxy::crypto::ServerKey;
 use rustdesk_keyexchange_proxy::proxy::{self, Ctx};
+use rustdesk_keyexchange_proxy::ws_bridge;
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
@@ -25,6 +33,15 @@ fn env_or(name: &str, default: &str) -> String {
 
 fn env_opt(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// A listen address, or `None` when set to `off` / `none` / `disabled` / `0`.
+fn env_listen(name: &str, default: &str) -> Option<String> {
+    let v = env_or(name, default);
+    match v.to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" | "false" | "0" => None,
+        _ => Some(v),
+    }
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -55,7 +72,10 @@ async fn main() {
 
 async fn run() -> Result<()> {
     let listen_addr = env_or("LISTEN_ADDR", "0.0.0.0:21116");
+    let ws_id_addr = env_listen("WS_ID_LISTEN_ADDR", "0.0.0.0:21118");
+    let ws_relay_addr = env_listen("WS_RELAY_LISTEN_ADDR", "0.0.0.0:21119");
     let hbbs_addr = env_or("HBBS_ADDR", "127.0.0.1:21116");
+    let hbbr_addr = env_or("HBBR_ADDR", "127.0.0.1:21117");
     let key_path = PathBuf::from(env_or("KEY_FILE_PATH", "/data/id_ed25519"));
     let connect_timeout = env_secs("CONNECT_TIMEOUT_SECS", 10)?;
     let first_frame_timeout = env_secs("FIRST_FRAME_TIMEOUT_SECS", 30)?;
@@ -93,54 +113,118 @@ async fn run() -> Result<()> {
         key,
         auth: Authenticator::new(auth_cfg)?,
         hbbs_addr: hbbs_addr.clone(),
+        hbbr_addr: hbbr_addr.clone(),
         connect_timeout,
         first_frame_timeout,
     });
 
-    let listener = TcpListener::bind(&listen_addr).await.with_context(|| format!("binding {listen_addr}"))?;
-    info!(listen = %listen_addr, hbbs = %hbbs_addr, "rustdesk-keyexchange-proxy started");
+    // Bind everything before serving, so a port clash fails the start instead of one listener.
+    let tcp = bind(&listen_addr).await?;
+    let ws_id = match &ws_id_addr {
+        Some(a) => Some(bind(a).await?),
+        None => None,
+    };
+    let ws_relay = match &ws_relay_addr {
+        Some(a) => Some(bind(a).await?),
+        None => None,
+    };
+    info!(
+        tcp = %listen_addr,
+        ws_id = ws_id_addr.as_deref().unwrap_or("off"),
+        ws_relay = ws_relay_addr.as_deref().unwrap_or("off"),
+        hbbs = %hbbs_addr,
+        hbbr = %hbbr_addr,
+        "rustdesk-keyexchange-proxy started"
+    );
 
+    // `stop` ends the accept loops; `shutdown` then tells open connections to finish.
+    let stop = CancellationToken::new();
     let shutdown = CancellationToken::new();
-    let tracker = TaskTracker::new();
-    let slots = Arc::new(Semaphore::new(max_conns));
-    let mut signal = std::pin::pin!(shutdown_signal());
+    let srv = Server {
+        ctx,
+        stop: stop.clone(),
+        shutdown: shutdown.clone(),
+        tracker: TaskTracker::new(),
+        slots: Arc::new(Semaphore::new(max_conns)),
+        max_conns,
+    };
 
-    loop {
-        tokio::select! {
-            _ = &mut signal => {
-                info!("shutdown signal received, closing listener");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
+    let signal = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            info!("shutdown signal received, closing listeners");
+            stop.cancel();
+        })
+    };
+
+    let served = tokio::try_join!(
+        srv.serve("tcp", Some(tcp), |s, p, ctx, sd| async move {
+            s.set_nodelay(true).ok();
+            proxy::handle_conn(s, p.to_string(), ctx, sd).await
+        }),
+        srv.serve("ws/id", ws_id, ws_bridge::handle_ws_id),
+        srv.serve("ws/relay", ws_relay, ws_bridge::handle_ws_relay),
+    );
+    stop.cancel();
+    signal.abort();
+
+    srv.tracker.close();
+    shutdown.cancel();
+    if tokio::time::timeout(grace, srv.tracker.wait()).await.is_err() {
+        warn!("{} connections still open after {:?}, exiting anyway", srv.tracker.len(), grace);
+    }
+    served?;
+    info!("bye");
+    Ok(())
+}
+
+async fn bind(addr: &str) -> Result<TcpListener> {
+    TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))
+}
+
+struct Server {
+    ctx: Arc<Ctx>,
+    stop: CancellationToken,
+    shutdown: CancellationToken,
+    tracker: TaskTracker,
+    /// Shared by all listeners.
+    slots: Arc<Semaphore>,
+    max_conns: usize,
+}
+
+impl Server {
+    /// Accept loop for one listener (`None` = disabled). Each connection runs in its own task,
+    /// so an error or a panic there never reaches the listener or the process.
+    async fn serve<F, Fut>(&self, name: &'static str, listener: Option<TcpListener>, handler: F) -> Result<()>
+    where
+        F: Fn(TcpStream, SocketAddr, Arc<Ctx>, CancellationToken) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Some(listener) = listener else { return Ok(()) };
+        loop {
+            let (stream, peer) = tokio::select! {
+                _ = self.stop.cancelled() => return Ok(()),
+                accepted = listener.accept() => match accepted {
                     Ok(x) => x,
                     Err(e) => {
-                        warn!("accept failed: {e}");
+                        warn!(listener = name, "accept failed: {e}");
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
-                };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    warn!(%peer, "MAX_CONNECTIONS={max_conns} reached, dropping connection");
-                    continue;
-                };
-                let (ctx, sd) = (ctx.clone(), shutdown.clone());
-                tracker.spawn(async move {
-                    proxy::handle_conn(stream, peer, ctx, sd).await;
-                    drop(permit);
-                });
-            }
+                },
+            };
+            let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+                warn!(listener = name, %peer, "MAX_CONNECTIONS={} reached, dropping connection", self.max_conns);
+                continue;
+            };
+            let fut = handler(stream, peer, self.ctx.clone(), self.shutdown.clone());
+            self.tracker.spawn(async move {
+                fut.await;
+                drop(permit);
+            });
         }
     }
-
-    drop(listener);
-    tracker.close();
-    shutdown.cancel();
-    if tokio::time::timeout(grace, tracker.wait()).await.is_err() {
-        warn!("{} connections still open after {:?}, exiting anyway", tracker.len(), grace);
-    }
-    info!("bye");
-    Ok(())
 }
 
 async fn shutdown_signal() {
